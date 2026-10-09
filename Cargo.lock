@@ -173,6 +173,7 @@ name = "hartig"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hartig-pubsub",
  "tokio",
  "tokio-listener",
  "tower",
@@ -189,6 +190,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]
