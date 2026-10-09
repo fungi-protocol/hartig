@@ -1,14 +1,19 @@
 use axum::{
     Router,
-    http::StatusCode,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderName, HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::post,
 };
-
 use serde::Deserialize;
+use std::sync::Arc;
 
-use crate::store::StoreError;
-use crate::types::{MESSAGE_SIZE, ParseTopicIdError, Seq};
+use crate::store::{StoreError, TopicStore};
+use crate::types::{MESSAGE_SIZE, ParseTopicIdError, Seq, TopicId};
+
+/// Response header carrying a posted message's position.
+const SEQ_HEADER: HeaderName = HeaderName::from_static("hartig-seq");
 
 /// Errors the pub-sub handlers return. A missing or invalid `?from=` is rejected by axum before any handler runs, so it never becomes an `ApiError`.
 #[derive(Debug, thiserror::Error)]
@@ -38,7 +43,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// What every pub-sub handler returns. Errors become responses through `IntoResponse`.
+/// What every pub-sub handler returns.
 type ApiResult<T> = Result<T, ApiError>;
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -46,12 +51,67 @@ struct Pull {
     from: Seq,
 }
 
+/// The store shared by every request
+type SharedStore = Arc<dyn TopicStore>;
+
+/// The pub-sub service's routes, with the store already attached.
+pub fn router(store: SharedStore) -> Router {
+    Router::new()
+        .route("/{topic}", post(post_message).get(get_messages))
+        // Bodies over MESSAGE_SIZE get 413
+        // Reject request bodies larger than MESSAGE_SIZE before they reach the handler.
+        .layer(DefaultBodyLimit::max(MESSAGE_SIZE))
+        .with_state(store)
+}
+
+/// `POST /{topic}`: append one fixed-size message.
+/// A duplicate gets the same response, with its original position.
+async fn post_message(
+    State(store): State<SharedStore>,
+    Path(topic): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let topic: TopicId = topic.parse()?;
+
+    if body.len() != MESSAGE_SIZE {
+        return Err(ApiError::WrongSize(body.len()));
+    }
+
+    // Blocking call: fine for the in-memory store just for the in-memory store.
+    let seq = store.append(&topic, Vec::from(body))?;
+    let seq = HeaderValue::from(seq);
+
+    Ok((StatusCode::CREATED, [(SEQ_HEADER, seq)]).into_response())
+}
+
+/// `GET /{topic}?from=SEQ`: pull every message from `from` onwards.
+/// The body is empty when there is nothing new, or the topic is unknown.
+async fn get_messages(
+    State(store): State<SharedStore>,
+    Path(topic): Path<String>,
+    Query(Pull { from }): Query<Pull>,
+) -> ApiResult<Response> {
+    let topic: TopicId = topic.parse()?;
+
+    let messages = store.read(&topic, from, None)?.messages;
+
+    Ok((
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/octet-stream")],
+        messages.concat(),
+    )
+        .into_response())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use axum::{extract::Query, http::Uri};
+    use crate::memory::MemoryStore;
+    use axum::body::Body;
+    use axum::http::{Request, Uri};
     use http_body_util::BodyExt;
+    use tower::ServiceExt;
 
     #[test]
     fn api_errors_map_to_statuses() {
@@ -82,8 +142,7 @@ mod tests {
 
     #[tokio::test]
     async fn store_error_body_hides_backend_details() {
-        let response =
-            ApiError::Store(StoreError::Backend("lock poisoned".to_owned())).into_response();
+        let response = ApiError::Store(StoreError::Backend("disk full".to_owned())).into_response();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"internal error");
     }
@@ -118,5 +177,30 @@ mod tests {
         ] {
             assert_eq!(pull(query), None, "{query}");
         }
+    }
+
+    fn post_request(topic: &str, body: Vec<u8>) -> Request<Body> {
+        Request::post(format!("/{topic}"))
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_new_then_duplicate() {
+        let app = router(Arc::new(MemoryStore::new()));
+        let topic = "ab".repeat(16);
+        let message = vec![1; MESSAGE_SIZE];
+
+        let first = app
+            .clone()
+            .oneshot(post_request(&topic, message.clone()))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(first.headers()[SEQ_HEADER], "0");
+
+        let retry = app.oneshot(post_request(&topic, message)).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::CREATED);
+        assert_eq!(retry.headers()[SEQ_HEADER], "0");
     }
 }
