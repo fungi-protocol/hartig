@@ -1,7 +1,7 @@
 use std::fmt;
 
 use bytes::Bytes;
-use hartig_pubsub::types::MESSAGE_SIZE;
+use hartig_pubsub::types::{MESSAGE_SIZE, Seq};
 use http::StatusCode;
 
 use crate::topic::Topic;
@@ -11,10 +11,14 @@ use crate::transport::{Transport, TransportError};
 pub enum ClientError {
     #[error("transport failed: {0}")]
     Transport(#[from] TransportError),
+    #[error("message must be {size} bytes, got {0}", size = MESSAGE_SIZE)]
+    WrongMessageSize(usize),
     #[error("unexpected status {0}")]
     UnexpectedStatus(StatusCode),
     #[error("body holds {0} bytes, not a whole number of {size}-byte messages", size = MESSAGE_SIZE)]
     WrongBodySize(usize),
+    #[error("missing or malformed position header")]
+    BadSeqHeader,
     #[error("base URL is not a valid URL")]
     InvalidUrl,
 }
@@ -40,6 +44,14 @@ impl<T: Transport> Client<T> {
         let (request, pull) = self.topic.pull_request();
         let response = self.transport.send(request).await?;
         self.topic.on_pull_response(pull, response)
+    }
+
+    /// Posts `message` and returns its seq.
+    /// Posting the same message again stores nothing and returns the same seq, so it is safe to retry.
+    pub async fn publish(&self, message: impl Into<Bytes>) -> Result<Seq, ClientError> {
+        let request = self.topic.publish_request(message.into())?;
+        let response = self.transport.send(request).await?;
+        self.topic.on_publish_response(response)
     }
 }
 
@@ -117,7 +129,7 @@ mod tests {
         (app.clone(), InProcess(app))
     }
 
-    /// Posts to the router directly, since the client cannot publish yet.
+    /// Posts to the router directly, bypassing the client.
     async fn post(app: &Router, topic: &TopicId, body: Vec<u8>) {
         let request = Request::post(format!("/{}", hex::encode(topic.as_bytes())))
             .body(Body::from(body))
@@ -193,5 +205,34 @@ mod tests {
             Err(ClientError::Transport(TransportError::Connect(_)))
         ));
         assert_eq!(client.topic().position(), 0);
+    }
+
+    #[tokio::test]
+    async fn publish_rejects_wrong_size_without_sending() {
+        let client = Client::new(NoTransport, topic(1));
+        assert!(matches!(
+            client.publish(vec![0; MESSAGE_SIZE - 1]).await,
+            Err(ClientError::WrongMessageSize(n)) if n == MESSAGE_SIZE - 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn published_messages_can_be_pulled() {
+        let (_, transport) = server();
+        let mut client = Client::new(transport, topic(1));
+
+        assert_eq!(client.publish(message(0)).await.unwrap(), 0);
+        assert_eq!(client.publish(message(1)).await.unwrap(), 1);
+        assert_eq!(client.pull().await.unwrap(), [message(0), message(1)]);
+    }
+
+    #[tokio::test]
+    async fn publishing_twice_returns_same_seq() {
+        let (_, transport) = server();
+        let mut client = Client::new(transport, topic(1));
+
+        assert_eq!(client.publish(message(7)).await.unwrap(), 0);
+        assert_eq!(client.publish(message(7)).await.unwrap(), 0);
+        assert_eq!(client.pull().await.unwrap(), [message(7)]);
     }
 }
