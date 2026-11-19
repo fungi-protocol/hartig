@@ -21,6 +21,12 @@ tokio = { workspace = true, features = [
 tokio-listener = { workspace = true, features = ["axum08", "unix"] }
 
 [dev-dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+pubsub-client.workspace = true
 tower = { workspace = true, features = ["util"] }
 
 [lints]
