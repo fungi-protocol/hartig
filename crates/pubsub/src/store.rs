@@ -339,7 +339,7 @@ pub(crate) mod store_contract {
             $(
                 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
                 async fn $name() {
-                    $crate::store::store_contract::$name(std::sync::Arc::new($new)).await;
+                    $crate::store::store_contract::$name(std::sync::Arc::new($new.await)).await;
                 }
             )*
         };

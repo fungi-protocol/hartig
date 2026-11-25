@@ -123,7 +123,7 @@ mod tests {
     use crate::store::{TopicStore, store_contract::store_contract_tests};
     use crate::types::TopicId;
 
-    store_contract_tests!(MemoryStore::new());
+    store_contract_tests!(async { MemoryStore::new() });
 
     #[tokio::test]
     async fn read_unknown_topic_creates_nothing() {
