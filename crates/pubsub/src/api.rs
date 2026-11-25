@@ -70,13 +70,10 @@ impl IntoResponse for ApiError {
 /// What every pub-sub handler returns.
 type ApiResult<T> = Result<T, ApiError>;
 
-/// The store shared by every request
-type SharedStore = Arc<dyn TopicStore>;
-
 /// The pub-sub service's routes, with the store already attached.
-pub fn router(store: SharedStore) -> Router {
+pub fn router<S: TopicStore>(store: Arc<S>) -> Router {
     Router::new()
-        .route("/{topic}", post(post_message).get(get_messages))
+        .route("/{topic}", post(post_message::<S>).get(get_messages::<S>))
         // Bodies over MESSAGE_SIZE get 413
         // so the handler's own size check only ever sees bodies that are too short.
         .layer(DefaultBodyLimit::max(MESSAGE_SIZE))
@@ -85,8 +82,8 @@ pub fn router(store: SharedStore) -> Router {
 
 /// `POST /{topic}`: append one fixed-size message.
 /// A duplicate gets the same response, with its original position.
-async fn post_message(
-    State(store): State<SharedStore>,
+async fn post_message<S: TopicStore>(
+    State(store): State<Arc<S>>,
     Path(topic): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -96,8 +93,7 @@ async fn post_message(
         return Err(ApiError::WrongSize(body.len()));
     }
 
-    // Blocking call: fine for the in-memory store just for the in-memory store.
-    let seq = store.append(&topic, Vec::from(body))?;
+    let seq = store.append(&topic, Vec::from(body)).await?;
     let seq = HeaderValue::from(seq);
 
     Ok((StatusCode::CREATED, [(SEQ_HEADER, seq)]).into_response())
@@ -105,8 +101,8 @@ async fn post_message(
 
 /// `GET /{topic}` with `Range: START-[END]`: pull messages by seq.
 /// 206 with the messages, or 416 with the topic's length when there's nothing new.
-async fn get_messages(
-    State(store): State<SharedStore>,
+async fn get_messages<S: TopicStore>(
+    State(store): State<Arc<S>>,
     Path(topic): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -117,7 +113,7 @@ async fn get_messages(
     let header = header.to_str().map_err(|_| RangeError::Malformed)?;
     let range = parse_range(header)?;
 
-    let result = store.read(&topic, range.start, range.max)?;
+    let result = store.read(&topic, range.start, range.max).await?;
     let total = result.total_count;
 
     // Caught up, past the end, or an unknown topic (total 0).
