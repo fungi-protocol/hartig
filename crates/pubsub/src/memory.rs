@@ -75,7 +75,7 @@ fn hash_message(message: &[u8]) -> [u8; 32] {
 }
 
 impl TopicStore for MemoryStore {
-    fn append(&self, topic: &TopicId, message: Vec<u8>) -> Result<Seq, StoreError> {
+    async fn append(&self, topic: &TopicId, message: Vec<u8>) -> Result<Seq, StoreError> {
         let existing = self
             .topics
             .read()
@@ -92,7 +92,7 @@ impl TopicStore for MemoryStore {
         Ok(log.append(message))
     }
 
-    fn read(
+    async fn read(
         &self,
         topic: &TopicId,
         start: Seq,
@@ -125,10 +125,10 @@ mod tests {
 
     store_contract_tests!(MemoryStore::new());
 
-    #[test]
-    fn read_unknown_topic_creates_nothing() {
+    #[tokio::test]
+    async fn read_unknown_topic_creates_nothing() {
         let store = MemoryStore::new();
-        store.read(&TopicId::new([1; 16]), 0, None).unwrap();
+        store.read(&TopicId::new([1; 16]), 0, None).await.unwrap();
         assert!(store.topics.read().unwrap().is_empty());
     }
 }
