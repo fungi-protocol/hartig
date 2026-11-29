@@ -88,15 +88,16 @@ pub fn encode_response(response: &Response<Vec<u8>>) -> Result<Vec<u8>, MessageE
 }
 
 /// Encode a request as unpadded known-length BHTTP, defaulting the scheme to
-/// `https` and rejecting CONNECT, userinfo, and a conflicting `Host`
-/// (RFC 9113 §8.3.1).
+/// `https` and rejecting CONNECT, userinfo, a non-numeric or empty port, and a
+/// conflicting `Host` (RFC 9113 §8.3.1).
 pub fn encode_request(request: &Request<Vec<u8>>) -> Result<Vec<u8>, MessageError> {
     if request.method() == http::Method::CONNECT {
         return Err(MessageError::Unsupported);
     }
     let uri = request.uri();
     let authority = uri.authority().map(|a| a.as_str()).unwrap_or("");
-    if authority.contains('@') || host_conflicts(request) {
+    if authority.contains('@') || !port_is_numeric(authority.as_bytes()) || host_conflicts(request)
+    {
         return Err(MessageError::Target);
     }
     // `:path` is never empty (RFC 9113 §8.3.1), but `path()` is for an
@@ -149,15 +150,13 @@ fn host_conflicts(request: &Request<Vec<u8>>) -> bool {
     })
 }
 
-/// Whether the port after the host (and any IPv6 literal) is all digits.
+/// Whether the port after the host (and any IPv6 literal), if present, is one
+/// or more digits. An empty port is rejected so each authority has one spelling.
 fn port_is_numeric(authority: &[u8]) -> bool {
     let host_port = authority.rsplit(|&b| b == b']').next().unwrap_or_default();
     host_port.iter().rposition(|&b| b == b':').is_none_or(|i| {
-        host_port
-            .get(i + 1..)
-            .unwrap_or_default()
-            .iter()
-            .all(u8::is_ascii_digit)
+        let port = host_port.get(i + 1..).unwrap_or_default();
+        !port.is_empty() && port.iter().all(u8::is_ascii_digit)
     })
 }
 
@@ -284,6 +283,14 @@ mod tests {
             encode_request(&request),
             Err(MessageError::Target)
         ));
+        let empty_port = Request::builder()
+            .uri("https://a.example:/x")
+            .body(Vec::new())
+            .expect("valid request");
+        assert!(matches!(
+            encode_request(&empty_port),
+            Err(MessageError::Target)
+        ));
 
         let message = bhttp::Message::request(
             b"GET".to_vec(),
@@ -386,6 +393,8 @@ mod tests {
             (b"", b"#f"),
             (b"a.example:abc", b"/"),
             (b"[::1]:8x", b"/"),
+            (b"a.example:", b"/"),
+            (b"[::1]:", b"/"),
             (b"a.example", b"*"),
             (b"", b"*"),
         ] {
