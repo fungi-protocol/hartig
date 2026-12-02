@@ -8,7 +8,16 @@ publish = false
 
 [dependencies]
 axum.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = [
+  "fs",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-listener = { workspace = true, features = ["axum08", "unix"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
