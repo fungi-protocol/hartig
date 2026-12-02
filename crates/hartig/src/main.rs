@@ -1,4 +1,5 @@
-use hartig_pubsub::memory::MemoryStore;
+use hartig_pubsub::files::FileStore;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,30 +12,56 @@ const ADDR_DOCS: &str =
     "https://docs.rs/tokio-listener/0.5.2/tokio_listener/enum.ListenerAddress.html";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn listen_addr() -> Result<ListenerAddress, String> {
-    let raw = std::env::var(ADDR_VAR).map_err(|err| format!("{ADDR_VAR}: {err}"))?;
-    raw.parse().map_err(|err| {
+const DATA_DIR_VAR: &str = "HARTIG_DATA_DIR";
+
+struct Config {
+    addr: ListenerAddress,
+    data_dir: PathBuf,
+}
+
+fn env_var(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|err| format!("{name}: {err}"))
+}
+
+fn config() -> Result<Config, String> {
+    let raw = env_var(ADDR_VAR)?;
+    let addr = raw.parse().map_err(|err| {
         format!("{ADDR_VAR}={raw:?} is not a listen address: {err} (see {ADDR_DOCS})")
-    })
+    })?;
+    let data_dir = data_dir(env_var(DATA_DIR_VAR)?)?;
+    Ok(Config { addr, data_dir })
+}
+
+fn data_dir(raw: String) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err(format!("{DATA_DIR_VAR} must not be empty"));
+    }
+    Ok(PathBuf::from(raw))
 }
 
 #[tokio::main]
 async fn main() {
-    let addr = match listen_addr() {
-        Ok(addr) => addr,
+    let config = match config() {
+        Ok(config) => config,
         Err(msg) => {
             eprintln!("hartig: {msg}");
             std::process::exit(1);
         }
     };
-    if let Err(err) = serve(addr).await {
+    if let Err(err) = serve(config).await {
         eprintln!("hartig: {err}");
         std::process::exit(1);
     }
 }
 
-async fn serve(addr: ListenerAddress) -> std::io::Result<()> {
-    let store = Arc::new(MemoryStore::new());
+async fn serve(config: Config) -> std::io::Result<()> {
+    let Config { addr, data_dir } = config;
+    let store = FileStore::open(&data_dir).await.map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("opening store at {}: {err}", data_dir.display()),
+        )
+    })?;
     let terminate = signal(SignalKind::terminate())?;
     let interrupt = signal(SignalKind::interrupt())?;
     let mut system_options = SystemOptions::default();
@@ -47,8 +74,9 @@ async fn serve(addr: ListenerAddress) -> std::io::Result<()> {
         _ => addr.to_string(),
     };
     println!("hartig listening on {listening_on}");
+    println!("hartig storing pubsub data in {}", data_dir.display());
     let (stopping_tx, stopping_rx) = oneshot::channel();
-    let server = axum::serve(listener, hartig::app(store))
+    let server = axum::serve(listener, hartig::app(Arc::new(store)))
         .with_graceful_shutdown(async move {
             shutdown_requested(terminate, interrupt).await;
             let _ = stopping_tx.send(());
@@ -85,5 +113,25 @@ async fn shutdown_requested(mut terminate: Signal, mut interrupt: Signal) {
     tokio::select! {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::data_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn empty_data_dir_is_rejected() {
+        assert!(data_dir(String::new()).is_err());
+    }
+
+    #[test]
+    fn data_dir_is_taken_as_given() {
+        assert_eq!(
+            data_dir("/var/lib/hartig".to_owned()).unwrap(),
+            PathBuf::from("/var/lib/hartig")
+        );
     }
 }
