@@ -15,6 +15,9 @@ allow = [
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
+skip = [
+  { crate = "syn@2", reason = "tracing-attributes still depends on syn 2" },
+]
 
 [sources]
 unknown-registry = "deny"
