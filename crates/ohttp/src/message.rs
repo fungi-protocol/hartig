@@ -1,5 +1,6 @@
-//! Binary HTTP (RFC 9292) encoding and decoding, with zero padding
-//! (RFC 9292 §3.8). Callers enforce input size limits.
+//! Binary HTTP (RFC 9292) encoding and decoding. Encoders zero-pad; decoders
+//! ignore padding (RFC 9292 §3.8), which clients may randomize. Callers
+//! enforce input size limits.
 
 use std::io::Cursor;
 
@@ -13,8 +14,6 @@ pub enum MessageError {
     Http(#[from] http::Error),
     #[error("message is longer than the padded length")]
     TooLarge,
-    #[error("padding after the BHTTP message is not all zero")]
-    Padding,
     #[error("wrong message kind, CONNECT, or trailers or informational responses present")]
     Unsupported,
     #[error("invalid request target")]
@@ -160,19 +159,10 @@ fn port_is_numeric(authority: &[u8]) -> bool {
     })
 }
 
-/// Read one message, rejecting nonzero padding, trailers, and informational responses.
+/// Read one message, ignoring padding and rejecting trailers and informational
+/// responses.
 fn read_padded(plaintext: &[u8]) -> Result<bhttp::Message, MessageError> {
-    let mut cursor = Cursor::new(plaintext);
-    let message = bhttp::Message::read_bhttp(&mut cursor)?;
-    let end = usize::try_from(cursor.position()).map_err(|_| MessageError::Padding)?;
-    if plaintext
-        .get(end..)
-        .unwrap_or_default()
-        .iter()
-        .any(|&b| b != 0)
-    {
-        return Err(MessageError::Padding);
-    }
+    let message = bhttp::Message::read_bhttp(&mut Cursor::new(plaintext))?;
     if !message.trailer().is_empty() || !message.informational().is_empty() {
         return Err(MessageError::Unsupported);
     }
@@ -261,16 +251,10 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_padding_is_rejected() {
-        let mut padded =
-            pad(encode_request(&sample_request()).expect("encode"), 512).expect("fits");
-        if let Some(last) = padded.last_mut() {
-            *last = 1;
-        }
-        assert!(matches!(
-            decode_request(&padded),
-            Err(MessageError::Padding)
-        ));
+    fn nonzero_padding_is_ignored() {
+        let mut padded = encode_request(&sample_request()).expect("encode");
+        padded.resize(512, 0xa5);
+        assert_eq!(decode_request(&padded).expect("decode").body(), b"payload");
     }
 
     #[test]
