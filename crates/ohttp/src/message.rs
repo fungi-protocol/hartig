@@ -29,12 +29,19 @@ pub fn pad(mut message: Vec<u8>, len: usize) -> Result<Vec<u8>, MessageError> {
     Ok(message)
 }
 
-/// Parse a padded BHTTP request in either framing mode.
-pub fn decode_request(plaintext: &[u8]) -> Result<Request<Vec<u8>>, MessageError> {
-    let message = read_padded(plaintext)?;
+/// Read one padded BHTTP message in either framing mode, ignoring the padding.
+pub fn decode(plaintext: &[u8]) -> Result<bhttp::Message, MessageError> {
+    Ok(bhttp::Message::read_bhttp(&mut Cursor::new(plaintext))?)
+}
+
+/// Validate a decoded message as an HTTP request.
+pub fn to_request(message: &bhttp::Message) -> Result<Request<Vec<u8>>, MessageError> {
     let control = message.control();
     // bhttp's binary decoder accepts CONNECT, which has no target resource here.
-    if !control.is_request() || control.method() == Some(&b"CONNECT"[..]) {
+    if !control.is_request()
+        || control.method() == Some(&b"CONNECT"[..])
+        || !message.trailer().is_empty()
+    {
         return Err(MessageError::Unsupported);
     }
 
@@ -118,12 +125,12 @@ pub fn encode_request(request: &Request<Vec<u8>>) -> Result<Vec<u8>, MessageErro
     write_known_length(message, request.headers(), request.body())
 }
 
-/// Parse a padded BHTTP response plaintext (client side).
-pub fn decode_response(plaintext: &[u8]) -> Result<Response<Vec<u8>>, MessageError> {
-    let message = read_padded(plaintext)?;
+/// Validate a decoded message as a final HTTP response (client side).
+pub fn to_response(message: &bhttp::Message) -> Result<Response<Vec<u8>>, MessageError> {
     let status = message
         .control()
         .status()
+        .filter(|_| message.trailer().is_empty() && message.informational().is_empty())
         .ok_or(MessageError::Unsupported)?;
     let response = Response::builder().status(status.code());
     let response = message
@@ -159,16 +166,6 @@ fn port_is_numeric(authority: &[u8]) -> bool {
     })
 }
 
-/// Read one message, ignoring padding and rejecting trailers and informational
-/// responses.
-fn read_padded(plaintext: &[u8]) -> Result<bhttp::Message, MessageError> {
-    let message = bhttp::Message::read_bhttp(&mut Cursor::new(plaintext))?;
-    if !message.trailer().is_empty() || !message.informational().is_empty() {
-        return Err(MessageError::Unsupported);
-    }
-    Ok(message)
-}
-
 fn write_known_length(
     mut message: bhttp::Message,
     headers: &HeaderMap,
@@ -187,6 +184,14 @@ fn write_known_length(
 mod tests {
     use super::*;
     use http::Method;
+
+    fn decode_request(plaintext: &[u8]) -> Result<Request<Vec<u8>>, MessageError> {
+        to_request(&decode(plaintext)?)
+    }
+
+    fn decode_response(plaintext: &[u8]) -> Result<Response<Vec<u8>>, MessageError> {
+        to_response(&decode(plaintext)?)
+    }
 
     fn sample_request() -> Request<Vec<u8>> {
         Request::builder()
