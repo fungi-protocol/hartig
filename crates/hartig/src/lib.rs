@@ -5,7 +5,7 @@ use hartig_pubsub::store::TopicStore;
 use std::sync::Arc;
 
 /// Hartig's full HTTP app: every service mounted at its prefix.
-pub fn app(pubsub_store: Arc<dyn TopicStore>) -> Router {
+pub fn app<S: TopicStore>(pubsub_store: Arc<S>) -> Router {
     Router::new().nest("/pubsub", hartig_pubsub::router(pubsub_store))
 }
 
