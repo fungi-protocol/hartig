@@ -41,7 +41,6 @@ pub const OHTTP_KEYS_MEDIA_TYPE: &str = "application/ohttp-keys";
 /// The gateway's HPKE key pair and its encoded `application/ohttp-keys`.
 #[derive(Debug)]
 pub struct ServerKeyConfig {
-    #[expect(dead_code, reason = "read by the gateway, added in the next commit")]
     pub(crate) server: ohttp::Server,
     encoded_ohttp_keys: Vec<u8>,
 }
