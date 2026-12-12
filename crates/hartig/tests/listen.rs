@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -11,9 +11,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Server(Child);
 
 impl Server {
-    fn start(addr: impl AsRef<std::ffi::OsStr>) -> (Self, String) {
+    fn start(addr: impl AsRef<std::ffi::OsStr>, data_dir: &Path) -> (Self, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hartig"))
             .env("HARTIG_ADDR", addr)
+            .env("HARTIG_DATA_DIR", data_dir)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -76,7 +77,7 @@ fn unix_socket_is_served_and_removed_on_sigterm() {
     let socket: PathBuf = dir.join("h.sock");
 
     for _ in 0..2 {
-        let (server, listening_on) = Server::start(&socket);
+        let (server, listening_on) = Server::start(&socket, &dir.join("data"));
         assert_eq!(listening_on, socket.to_str().unwrap());
         let response = get(std::os::unix::net::UnixStream::connect(&socket).unwrap());
         assert!(response.starts_with("HTTP/1.1 404"), "{response}");
@@ -90,8 +91,12 @@ fn unix_socket_is_served_and_removed_on_sigterm() {
 
 #[test]
 fn tcp_prints_the_bound_port() {
-    let (_server, listening_on) = Server::start("127.0.0.1:0");
+    let dir = std::env::temp_dir().join(format!("hartig-tcp-{}", std::process::id()));
+    let (server, listening_on) = Server::start("127.0.0.1:0", &dir);
     assert!(!listening_on.ends_with(":0"), "{listening_on}");
     let response = get(std::net::TcpStream::connect(&listening_on).unwrap());
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+
+    drop(server);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
