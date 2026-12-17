@@ -1,3 +1,5 @@
+use hartig_pubsub::memory::MemoryStore;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -32,6 +34,7 @@ async fn main() {
 }
 
 async fn serve(addr: ListenerAddress) -> std::io::Result<()> {
+    let store = Arc::new(MemoryStore::new());
     let terminate = signal(SignalKind::terminate())?;
     let interrupt = signal(SignalKind::interrupt())?;
     let mut system_options = SystemOptions::default();
@@ -45,7 +48,7 @@ async fn serve(addr: ListenerAddress) -> std::io::Result<()> {
     };
     println!("hartig listening on {listening_on}");
     let (stopping_tx, stopping_rx) = oneshot::channel();
-    let server = axum::serve(listener, hartig::app())
+    let server = axum::serve(listener, hartig::app(store))
         .with_graceful_shutdown(async move {
             shutdown_requested(terminate, interrupt).await;
             let _ = stopping_tx.send(());

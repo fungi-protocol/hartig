@@ -14,6 +14,7 @@ repository = "https://github.com/fungi-protocol/hartig"
 [workspace.dependencies]
 axum = "0.8.9"
 bhttp = { version = "0.8", default-features = false }
+hartig-pubsub = { path = "crates/pubsub" }
 hex = "0.4.3"
 http = "1"
 http-body-util = "0.1.5"
