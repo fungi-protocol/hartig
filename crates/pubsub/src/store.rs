@@ -23,21 +23,26 @@ pub struct ReadResult {
 /// - Methods are safe to call concurrently; the backend does its own locking.
 /// - Message size is not checked here; the HTTP layer enforces it.
 pub trait TopicStore: Send + Sync + 'static {
-    /// Append `message` to `topic`, taking ownership of it, and return its position.
+    type Topic<'a>: Topic
+    where
+        Self: 'a;
+
+    /// The topic `id`. Getting a topic never creates it.
+    fn topic(&self, id: &TopicId) -> Self::Topic<'_>;
+}
+
+/// One topic's message log.
+pub trait Topic: Send + Sync {
+    /// Append `message` and return its position.
     /// - The first append creates the topic; until a message is stored, reading it looks the same as reading an unknown topic.
     /// - A duplicate (same bytes, same topic) stores nothing and returns the original position.
-    fn append(
-        &self,
-        topic: &TopicId,
-        message: Vec<u8>,
-    ) -> impl Future<Output = Result<Seq, StoreError>> + Send;
+    fn append(&self, message: &[u8]) -> impl Future<Output = Result<Seq, StoreError>> + Send;
 
     /// Read up to `max` messages from position `start` (`None` reads to the end).
     /// - Reading past the end, or an unknown topic, returns no messages and is not an error.
     /// - Reading never creates a topic.
     fn read(
         &self,
-        topic: &TopicId,
         start: Seq,
         max: Option<usize>,
     ) -> impl Future<Output = Result<ReadResult, StoreError>> + Send;
@@ -47,7 +52,7 @@ pub trait TopicStore: Send + Sync + 'static {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod store_contract {
-    use super::{ReadResult, TopicStore};
+    use super::{ReadResult, Topic, TopicStore};
     use crate::types::{Seq, TopicId};
     use std::sync::Arc;
 
@@ -60,22 +65,22 @@ pub(crate) mod store_contract {
     }
 
     async fn read_all(store: &impl TopicStore, t: &TopicId) -> ReadResult {
-        store.read(t, 0, None).await.unwrap()
+        store.topic(t).read(0, None).await.unwrap()
     }
 
     pub(crate) async fn positions_increase_by_one(store: Arc<impl TopicStore>) {
         let t = topic(1);
         for n in 0..3 {
-            assert_eq!(store.append(&t, msg(n)).await.unwrap(), Seq::from(n));
+            assert_eq!(store.topic(&t).append(&msg(n)).await.unwrap(), Seq::from(n));
         }
     }
 
     pub(crate) async fn topics_are_isolated(store: Arc<impl TopicStore>) {
         let (a, b) = (topic(1), topic(2));
-        assert_eq!(store.append(&a, msg(1)).await.unwrap(), 0);
-        assert_eq!(store.append(&b, msg(2)).await.unwrap(), 0);
-        assert_eq!(store.append(&a, msg(3)).await.unwrap(), 1);
-        assert_eq!(store.append(&b, msg(4)).await.unwrap(), 1);
+        assert_eq!(store.topic(&a).append(&msg(1)).await.unwrap(), 0);
+        assert_eq!(store.topic(&b).append(&msg(2)).await.unwrap(), 0);
+        assert_eq!(store.topic(&a).append(&msg(3)).await.unwrap(), 1);
+        assert_eq!(store.topic(&b).append(&msg(4)).await.unwrap(), 1);
 
         let expected_a = ReadResult {
             messages: vec![msg(1), msg(3)],
@@ -91,11 +96,11 @@ pub(crate) mod store_contract {
 
     pub(crate) async fn duplicate_is_stored_once(store: Arc<impl TopicStore>) {
         let t = topic(1);
-        assert_eq!(store.append(&t, msg(1)).await.unwrap(), 0);
-        assert_eq!(store.append(&t, msg(2)).await.unwrap(), 1);
-        assert_eq!(store.append(&t, msg(1)).await.unwrap(), 0);
-        assert_eq!(store.append(&t, msg(2)).await.unwrap(), 1);
-        assert_eq!(store.append(&t, msg(3)).await.unwrap(), 2);
+        assert_eq!(store.topic(&t).append(&msg(1)).await.unwrap(), 0);
+        assert_eq!(store.topic(&t).append(&msg(2)).await.unwrap(), 1);
+        assert_eq!(store.topic(&t).append(&msg(1)).await.unwrap(), 0);
+        assert_eq!(store.topic(&t).append(&msg(2)).await.unwrap(), 1);
+        assert_eq!(store.topic(&t).append(&msg(3)).await.unwrap(), 2);
 
         let expected = ReadResult {
             messages: vec![msg(1), msg(2), msg(3)],
@@ -106,8 +111,8 @@ pub(crate) mod store_contract {
 
     pub(crate) async fn duplicates_are_per_topic(store: Arc<impl TopicStore>) {
         let (a, b) = (topic(1), topic(2));
-        assert_eq!(store.append(&a, msg(1)).await.unwrap(), 0);
-        assert_eq!(store.append(&b, msg(1)).await.unwrap(), 0);
+        assert_eq!(store.topic(&a).append(&msg(1)).await.unwrap(), 0);
+        assert_eq!(store.topic(&b).append(&msg(1)).await.unwrap(), 0);
 
         let expected = ReadResult {
             messages: vec![msg(1)],
@@ -120,51 +125,51 @@ pub(crate) mod store_contract {
     pub(crate) async fn read_from_position_returns_newer(store: Arc<impl TopicStore>) {
         let t = topic(1);
         for n in 0..4 {
-            store.append(&t, msg(n)).await.unwrap();
+            store.topic(&t).append(&msg(n)).await.unwrap();
         }
 
         let expected = ReadResult {
             messages: vec![msg(2), msg(3)],
             total_count: 4,
         };
-        assert_eq!(store.read(&t, 2, None).await.unwrap(), expected);
+        assert_eq!(store.topic(&t).read(2, None).await.unwrap(), expected);
     }
 
     pub(crate) async fn read_respects_max(store: Arc<impl TopicStore>) {
         let t = topic(1);
         for n in 0..4 {
-            store.append(&t, msg(n)).await.unwrap();
+            store.topic(&t).append(&msg(n)).await.unwrap();
         }
 
         let expected = ReadResult {
             messages: vec![msg(0), msg(1)],
             total_count: 4,
         };
-        assert_eq!(store.read(&t, 0, Some(2)).await.unwrap(), expected);
+        assert_eq!(store.topic(&t).read(0, Some(2)).await.unwrap(), expected);
 
         let from_middle = ReadResult {
             messages: vec![msg(1), msg(2)],
             total_count: 4,
         };
-        assert_eq!(store.read(&t, 1, Some(2)).await.unwrap(), from_middle);
+        assert_eq!(store.topic(&t).read(1, Some(2)).await.unwrap(), from_middle);
 
         let none = ReadResult {
             messages: vec![],
             total_count: 4,
         };
-        assert_eq!(store.read(&t, 0, Some(0)).await.unwrap(), none);
+        assert_eq!(store.topic(&t).read(0, Some(0)).await.unwrap(), none);
 
         let from_middle_to_end = ReadResult {
             messages: vec![msg(2), msg(3)],
             total_count: 4,
         };
         assert_eq!(
-            store.read(&t, 2, Some(usize::MAX)).await.unwrap(),
+            store.topic(&t).read(2, Some(usize::MAX)).await.unwrap(),
             from_middle_to_end
         );
 
         assert_eq!(
-            store.read(&t, 0, Some(usize::MAX)).await.unwrap(),
+            store.topic(&t).read(0, Some(usize::MAX)).await.unwrap(),
             read_all(&*store, &t).await
         );
     }
@@ -172,16 +177,19 @@ pub(crate) mod store_contract {
     pub(crate) async fn read_past_end_returns_nothing(store: Arc<impl TopicStore>) {
         let t = topic(1);
         for n in 0..4 {
-            store.append(&t, msg(n)).await.unwrap();
+            store.topic(&t).append(&msg(n)).await.unwrap();
         }
 
         let expected = ReadResult {
             messages: vec![],
             total_count: 4,
         };
-        assert_eq!(store.read(&t, 4, None).await.unwrap(), expected);
-        assert_eq!(store.read(&t, 100, None).await.unwrap(), expected);
-        assert_eq!(store.read(&t, Seq::MAX, None).await.unwrap(), expected);
+        assert_eq!(store.topic(&t).read(4, None).await.unwrap(), expected);
+        assert_eq!(store.topic(&t).read(100, None).await.unwrap(), expected);
+        assert_eq!(
+            store.topic(&t).read(Seq::MAX, None).await.unwrap(),
+            expected
+        );
     }
 
     pub(crate) async fn read_unknown_topic_returns_nothing(store: Arc<impl TopicStore>) {
@@ -194,7 +202,7 @@ pub(crate) mod store_contract {
 
         // An empty topic created by the read is invisible through the trait,
         // so each backend checks "reading creates nothing" in its own tests.
-        assert_eq!(store.append(&t, msg(1)).await.unwrap(), 0);
+        assert_eq!(store.topic(&t).append(&msg(1)).await.unwrap(), 0);
         let expected = ReadResult {
             messages: vec![msg(1)],
             total_count: 1,
@@ -206,7 +214,7 @@ pub(crate) mod store_contract {
         let t = topic(1);
         let sent = vec![msg(1), msg(2), msg(3)];
         for m in &sent {
-            store.append(&t, m.clone()).await.unwrap();
+            store.topic(&t).append(m).await.unwrap();
         }
 
         let expected = ReadResult {
@@ -220,12 +228,12 @@ pub(crate) mod store_contract {
 
     pub(crate) async fn appends_continue_after_reads(store: Arc<impl TopicStore>) {
         let t = topic(1);
-        store.append(&t, msg(1)).await.unwrap();
-        store.append(&t, msg(2)).await.unwrap();
+        store.topic(&t).append(&msg(1)).await.unwrap();
+        store.topic(&t).append(&msg(2)).await.unwrap();
         read_all(&*store, &t).await;
-        store.read(&t, 1, Some(1)).await.unwrap();
+        store.topic(&t).read(1, Some(1)).await.unwrap();
 
-        assert_eq!(store.append(&t, msg(3)).await.unwrap(), 2);
+        assert_eq!(store.topic(&t).append(&msg(3)).await.unwrap(), 2);
         let expected = ReadResult {
             messages: vec![msg(1), msg(2), msg(3)],
             total_count: 3,
@@ -243,7 +251,7 @@ pub(crate) mod store_contract {
             let store = Arc::clone(&store);
             writers.spawn(async move {
                 for i in 0..PER_WRITER {
-                    store.append(&t, vec![writer, i]).await.unwrap();
+                    store.topic(&t).append(&[writer, i]).await.unwrap();
                 }
             });
         }
@@ -292,7 +300,7 @@ pub(crate) mod store_contract {
             tasks.spawn(async move {
                 let mut appended = Vec::with_capacity(PER_TASK.into());
                 for i in 0..PER_TASK {
-                    let seq = store.append(&t, vec![task, i]).await.unwrap();
+                    let seq = store.topic(&t).append(&[task, i]).await.unwrap();
                     appended.push((task, i, seq));
                 }
                 appended
@@ -317,6 +325,26 @@ pub(crate) mod store_contract {
         }
     }
 
+    pub(crate) async fn concurrent_duplicates_share_one_position(store: Arc<impl TopicStore>) {
+        const TASKS: u8 = 8;
+        let t = topic(1);
+        store.topic(&t).append(&msg(0)).await.unwrap();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..TASKS {
+            let store = Arc::clone(&store);
+            tasks.spawn(async move { store.topic(&t).append(&msg(1)).await.unwrap() });
+        }
+        let seqs: Vec<Seq> = tasks.join_all().await;
+        assert!(seqs.iter().all(|&seq| seq == 1));
+
+        let expected = ReadResult {
+            messages: vec![msg(0), msg(1)],
+            total_count: 2,
+        };
+        assert_eq!(read_all(&*store, &t).await, expected);
+    }
+
     macro_rules! store_contract_tests {
         ($new:expr) => {
             $crate::store::store_contract::store_contract_tests!(
@@ -333,6 +361,7 @@ pub(crate) mod store_contract {
                 appends_continue_after_reads,
                 reads_during_appends_see_a_consistent_prefix,
                 concurrent_appends_get_unique_gap_free_positions,
+                concurrent_duplicates_share_one_position,
             );
         };
         (@each $new:expr; $($name:ident),* $(,)?) => {
