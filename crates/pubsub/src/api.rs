@@ -51,13 +51,10 @@ struct Pull {
     from: Seq,
 }
 
-/// The store shared by every request
-type SharedStore = Arc<dyn TopicStore>;
-
 /// The pub-sub service's routes, with the store already attached.
-pub fn router(store: SharedStore) -> Router {
+pub fn router<S: TopicStore>(store: Arc<S>) -> Router {
     Router::new()
-        .route("/{topic}", post(post_message).get(get_messages))
+        .route("/{topic}", post(post_message::<S>).get(get_messages::<S>))
         // Bodies over MESSAGE_SIZE get 413
         // Reject request bodies larger than MESSAGE_SIZE before they reach the handler.
         .layer(DefaultBodyLimit::max(MESSAGE_SIZE))
@@ -66,8 +63,8 @@ pub fn router(store: SharedStore) -> Router {
 
 /// `POST /{topic}`: append one fixed-size message.
 /// A duplicate gets the same response, with its original position.
-async fn post_message(
-    State(store): State<SharedStore>,
+async fn post_message<S: TopicStore>(
+    State(store): State<Arc<S>>,
     Path(topic): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -77,8 +74,7 @@ async fn post_message(
         return Err(ApiError::WrongSize(body.len()));
     }
 
-    // Blocking call: fine for the in-memory store just for the in-memory store.
-    let seq = store.append(&topic, Vec::from(body))?;
+    let seq = store.append(&topic, Vec::from(body)).await?;
     let seq = HeaderValue::from(seq);
 
     Ok((StatusCode::CREATED, [(SEQ_HEADER, seq)]).into_response())
@@ -86,14 +82,14 @@ async fn post_message(
 
 /// `GET /{topic}?from=SEQ`: pull every message from `from` onwards.
 /// The body is empty when there is nothing new, or the topic is unknown.
-async fn get_messages(
-    State(store): State<SharedStore>,
+async fn get_messages<S: TopicStore>(
+    State(store): State<Arc<S>>,
     Path(topic): Path<String>,
     Query(Pull { from }): Query<Pull>,
 ) -> ApiResult<Response> {
     let topic: TopicId = topic.parse()?;
 
-    let messages = store.read(&topic, from, None)?.messages;
+    let messages = store.read(&topic, from, None).await?.messages;
 
     Ok((
         StatusCode::OK,
