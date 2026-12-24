@@ -1,5 +1,9 @@
 use std::fmt;
 
+use bytes::Bytes;
+use hartig_pubsub::types::MESSAGE_SIZE;
+use http::StatusCode;
+
 use crate::topic::Topic;
 use crate::transport::{Transport, TransportError};
 
@@ -7,6 +11,10 @@ use crate::transport::{Transport, TransportError};
 pub enum ClientError {
     #[error("transport failed: {0}")]
     Transport(#[from] TransportError),
+    #[error("unexpected status {0}")]
+    UnexpectedStatus(StatusCode),
+    #[error("body holds {0} bytes, not a whole number of {size}-byte messages", size = MESSAGE_SIZE)]
+    WrongBodySize(usize),
     #[error("base URL is not a valid URL")]
     InvalidUrl,
 }
@@ -26,6 +34,13 @@ impl<T: Transport> Client<T> {
     pub fn topic(&self) -> &Topic {
         &self.topic
     }
+
+    /// Fetches new messages from the pubsub server since the last pull.
+    pub async fn pull(&mut self) -> Result<Vec<Bytes>, ClientError> {
+        let (request, pull) = self.topic.pull_request();
+        let response = self.transport.send(request).await?;
+        self.topic.on_pull_response(pull, response)
+    }
 }
 
 /// Leaves out the transport, and the topic shows only its position.
@@ -41,10 +56,14 @@ impl<T: Transport> fmt::Debug for Client<T> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use hartig_pubsub::types::TopicId;
-    use http::{Request, Response};
+    use axum::Router;
+    use axum::body::Body;
+    use hartig_pubsub::memory::MemoryStore;
+    use hartig_pubsub::types::{MESSAGE_SIZE, TopicId};
+    use http::{Request, Response, StatusCode};
+    use http_body_util::BodyExt;
     use std::sync::Arc;
+    use tower::ServiceExt;
 
     struct NoTransport;
 
@@ -54,12 +73,57 @@ mod tests {
         }
     }
 
+    /// Sends requests straight into the real router, with no network.
+    struct InProcess(Router);
+
+    impl Transport for InProcess {
+        async fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, TransportError> {
+            let response = self
+                .0
+                .clone()
+                .oneshot(request.map(Body::from))
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            Ok(Response::from_parts(parts, body))
+        }
+    }
+
+    /// Fails every request as if the server were unreachable.
+    struct Unreachable;
+
+    impl Transport for Unreachable {
+        async fn send(&self, _request: Request<Bytes>) -> Result<Response<Bytes>, TransportError> {
+            Err(TransportError::Connect("unreachable".to_owned()))
+        }
+    }
+
     fn id(n: u8) -> TopicId {
         TopicId::new([n; 16])
     }
 
     fn topic(n: u8) -> Topic {
         Topic::new(id(n), "http://host").unwrap()
+    }
+
+    /// A valid message filled with `n`, so tests can tell messages apart.
+    fn message(n: u8) -> Vec<u8> {
+        vec![n; MESSAGE_SIZE]
+    }
+
+    fn server() -> (Router, InProcess) {
+        let app = hartig_pubsub::router(Arc::new(MemoryStore::new()));
+        (app.clone(), InProcess(app))
+    }
+
+    /// Posts to the router directly, since the client cannot publish yet.
+    async fn post(app: &Router, topic: &TopicId, body: Vec<u8>) {
+        let request = Request::post(format!("/{}", hex::encode(topic.as_bytes())))
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
     }
 
     #[test]
@@ -81,5 +145,53 @@ mod tests {
     fn debug_hides_topic_id() {
         let client = Client::new(NoTransport, topic(0xab));
         assert!(!format!("{client:?}").contains(&"ab".repeat(16)));
+    }
+
+    #[tokio::test]
+    async fn pull_returns_messages_in_order_then_nothing() {
+        let (app, transport) = server();
+        let mut client = Client::new(transport, topic(1));
+        for n in 0..3 {
+            post(&app, &id(1), message(n)).await;
+        }
+
+        let pulled = client.pull().await.unwrap();
+        assert_eq!(pulled, [message(0), message(1), message(2)]);
+        assert_eq!(client.topic().position(), 3);
+        assert!(client.pull().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pull_returns_only_new_messages() {
+        let (app, transport) = server();
+        let mut client = Client::new(transport, topic(1));
+        post(&app, &id(1), message(0)).await;
+        client.pull().await.unwrap();
+
+        post(&app, &id(1), message(1)).await;
+        post(&app, &id(1), message(2)).await;
+        assert_eq!(client.pull().await.unwrap(), [message(1), message(2)]);
+    }
+
+    #[tokio::test]
+    async fn clients_sharing_a_transport_read_only_their_own_topic() {
+        let (app, transport) = server();
+        let mut first = Client::new(&transport, topic(1));
+        let mut second = Client::new(&transport, topic(2));
+        post(&app, &id(1), message(1)).await;
+        post(&app, &id(2), message(2)).await;
+
+        assert_eq!(first.pull().await.unwrap(), [message(1)]);
+        assert_eq!(second.pull().await.unwrap(), [message(2)]);
+    }
+
+    #[tokio::test]
+    async fn pull_reports_transport_failure_and_keeps_position() {
+        let mut client = Client::new(Unreachable, topic(1));
+        assert!(matches!(
+            client.pull().await,
+            Err(ClientError::Transport(TransportError::Connect(_)))
+        ));
+        assert_eq!(client.topic().position(), 0);
     }
 }
