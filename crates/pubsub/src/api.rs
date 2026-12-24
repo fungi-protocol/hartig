@@ -9,7 +9,7 @@ use axum::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::store::{StoreError, TopicStore};
+use crate::store::{StoreError, Topic, TopicStore};
 use crate::types::{MESSAGE_SIZE, ParseTopicIdError, Seq, TopicId};
 
 /// Response header carrying a posted message's position.
@@ -74,7 +74,7 @@ async fn post_message<S: TopicStore>(
         return Err(ApiError::WrongSize(body.len()));
     }
 
-    let seq = store.append(&topic, Vec::from(body)).await?;
+    let seq = store.topic(&topic).append(&body).await?;
     let seq = HeaderValue::from(seq);
 
     Ok((StatusCode::CREATED, [(SEQ_HEADER, seq)]).into_response())
@@ -89,7 +89,7 @@ async fn get_messages<S: TopicStore>(
 ) -> ApiResult<Response> {
     let topic: TopicId = topic.parse()?;
 
-    let messages = store.read(&topic, from, None).await?.messages;
+    let messages = store.topic(&topic).read(from, None).await?.messages;
 
     Ok((
         StatusCode::OK,
