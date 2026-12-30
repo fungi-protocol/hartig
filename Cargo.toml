@@ -13,12 +13,12 @@ repository = "https://github.com/fungi-protocol/hartig"
 
 [workspace.dependencies]
 axum = "0.8.9"
-bhttp = { version = "0.8", default-features = false }
+bhttp = { version = "0.9", default-features = false }
 hartig-pubsub = { path = "crates/pubsub" }
 hex = "0.4.3"
 http = "1"
 http-body-util = "0.1.5"
-ohttp = { version = "0.8", default-features = false }
+ohttp = { version = "0.9", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11"
 thiserror = "2.0.21"
