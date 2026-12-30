@@ -1,6 +1,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use hartig_pubsub::SEQ_HEADER;
 use hartig_pubsub::types::{MESSAGE_SIZE, Seq, TopicId};
 use http::{Method, Request, Response, StatusCode, Uri};
 
@@ -79,6 +80,28 @@ impl Topic {
         let next = pull.from.saturating_add(messages.len() as Seq);
         self.position = self.position.max(next);
         Ok(messages)
+    }
+
+    /// Posts `message`, which must be exactly `MESSAGE_SIZE` bytes.
+    pub fn publish_request(&self, message: Bytes) -> Result<Request<Bytes>, ClientError> {
+        if message.len() != MESSAGE_SIZE {
+            return Err(ClientError::WrongMessageSize(message.len()));
+        }
+        Ok(self.request(Method::POST, self.url.clone(), message))
+    }
+
+    /// Reads the seq the server stored the message at.
+    /// A duplicate gets its original seq, so retrying a publish is safe.
+    pub fn on_publish_response(&self, response: Response<Bytes>) -> Result<Seq, ClientError> {
+        if response.status() != StatusCode::CREATED {
+            return Err(ClientError::UnexpectedStatus(response.status()));
+        }
+        response
+            .headers()
+            .get(SEQ_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .ok_or(ClientError::BadSeqHeader)
     }
 
     fn request(&self, method: Method, uri: String, body: Bytes) -> Request<Bytes> {
@@ -215,5 +238,52 @@ mod tests {
             Err(ClientError::WrongBodySize(n)) if n == MESSAGE_SIZE + 1
         ));
         assert_eq!(topic.position(), 0);
+    }
+
+    #[test]
+    fn publish_request_posts_the_message() {
+        let request = topic().publish_request(Bytes::from(message(7))).unwrap();
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(
+            request.uri().to_string(),
+            format!("http://host/pubsub/{}", "01".repeat(16))
+        );
+        assert_eq!(request.body(), &message(7));
+    }
+
+    #[test]
+    fn publish_rejects_wrong_size() {
+        assert!(matches!(
+            topic().publish_request(Bytes::from(vec![0; MESSAGE_SIZE - 1])),
+            Err(ClientError::WrongMessageSize(n)) if n == MESSAGE_SIZE - 1
+        ));
+    }
+
+    #[test]
+    fn publish_response_gives_seq() {
+        let response = Response::builder()
+            .status(StatusCode::CREATED)
+            .header(SEQ_HEADER, "4")
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(topic().on_publish_response(response).unwrap(), 4);
+    }
+
+    #[test]
+    fn publish_rejects_unexpected_status() {
+        assert!(matches!(
+            topic().on_publish_response(response(StatusCode::INTERNAL_SERVER_ERROR, vec![])),
+            Err(ClientError::UnexpectedStatus(
+                StatusCode::INTERNAL_SERVER_ERROR
+            ))
+        ));
+    }
+
+    #[test]
+    fn publish_rejects_missing_seq_header() {
+        assert!(matches!(
+            topic().on_publish_response(response(StatusCode::CREATED, vec![])),
+            Err(ClientError::BadSeqHeader)
+        ));
     }
 }
