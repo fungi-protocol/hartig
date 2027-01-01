@@ -17,6 +17,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
   { crate = "syn@2", reason = "tracing-attributes, zeroize_derive and curve25519-dalek-derive (via ohttp/hpke) have no syn 3 release yet" },
+  { crate = "windows-link@0.2", reason = "windows-sys 0.61 uses windows-link 0.2 while tokio 1.55 uses 0.101" },
 ]
 
 [sources]
