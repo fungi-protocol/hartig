@@ -452,7 +452,10 @@ mod tests {
         message
             .write_bhttp(bhttp::Mode::KnownLength, &mut out)
             .expect("write");
-        assert!(matches!(decode_request(&out), Err(MessageError::Target)));
+        assert!(matches!(
+            decode_request(&out),
+            Err(MessageError::Bhttp(bhttp::Error::InvalidField))
+        ));
     }
 
     #[test]
@@ -480,7 +483,7 @@ mod tests {
                 .expect("write");
             assert!(matches!(
                 decode_request(&out),
-                Err(MessageError::Unsupported)
+                Err(MessageError::Unsupported | MessageError::Bhttp(bhttp::Error::InvalidField))
             ));
         }
 
@@ -506,9 +509,11 @@ mod tests {
             Err(MessageError::Unsupported)
         ));
 
-        let status = bhttp::StatusCode::try_from(103_u16).expect("status");
+        // A known-length response with an informational 103 before its final 200.
+        // Each status is a two-byte varint followed by an empty field section.
+        let encoded = [1, 0x40, 103, 0, 0x40, 200, 0];
         assert!(matches!(
-            parse_response(&bhttp::Message::response(status)),
+            decode_response(&encoded),
             Err(MessageError::Unsupported)
         ));
     }
@@ -558,7 +563,10 @@ mod tests {
                 .write_bhttp(bhttp::Mode::KnownLength, &mut out)
                 .expect("write");
             assert!(
-                matches!(decode_request(&out), Err(MessageError::Target)),
+                matches!(
+                    decode_request(&out),
+                    Err(MessageError::Bhttp(bhttp::Error::InvalidField))
+                ),
                 "{scheme:?}"
             );
         }
@@ -592,7 +600,10 @@ mod tests {
             message
                 .write_bhttp(bhttp::Mode::KnownLength, &mut out)
                 .expect("write");
-            assert!(matches!(decode_request(&out), Err(MessageError::Target)));
+            assert!(matches!(
+                decode_request(&out),
+                Err(MessageError::Target | MessageError::Bhttp(bhttp::Error::InvalidField))
+            ));
         }
 
         let asterisk = Request::builder()
@@ -763,7 +774,10 @@ mod tests {
         message
             .write_bhttp(bhttp::Mode::KnownLength, &mut out)
             .expect("write");
-        assert!(matches!(decode_request(&out), Err(MessageError::Field)));
+        assert!(matches!(
+            decode_request(&out),
+            Err(MessageError::Bhttp(bhttp::Error::InvalidField))
+        ));
 
         // bhttp joins cookie lines with `; `, which must not hide their edges.
         for cookies in [["a=1 ", "b=2"], ["a=1", "\tb=2"], ["", ""]] {
@@ -781,7 +795,10 @@ mod tests {
                 .write_bhttp(bhttp::Mode::KnownLength, &mut out)
                 .expect("write");
             assert!(
-                matches!(decode_request(&out), Err(MessageError::Field)),
+                matches!(
+                    decode_request(&out),
+                    Err(MessageError::Field | MessageError::Bhttp(bhttp::Error::InvalidField))
+                ),
                 "{cookies:?}"
             );
         }
